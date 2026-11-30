@@ -1,4 +1,5 @@
-# PSX_Download_Workflow_v1.00.yml
+# PSX_Download_Workflow_v1.01.yml
+# v1.01: prints what PSX returns (status + preview), browser-like headers, retries/fallbacks, no \r progress
 # ONE file that does everything on GitHub (no Python needed on your PC).
 # Put it in your repository at:   .github/workflows/PSX_Download_Workflow_v1.00.yml
 # Then: Actions tab -> "PSX download" -> Run workflow.
@@ -41,7 +42,7 @@ jobs:
         run: |
           cat > psx_download.py <<'PY'
           """
-          PSX_Download_v1.00.py  -  Pakistan Stock Exchange daily history downloader
+          PSX_Download_v1.01.py  -  Pakistan Stock Exchange daily history downloader
           ---------------------------------------------------------------------------
           Downloads daily price history for the KSE-100 index and the KSE-30 stocks
           from the PSX Data Portal (dps.psx.com.pk) and saves one CSV per symbol.
@@ -81,8 +82,10 @@ jobs:
           BASE = "https://dps.psx.com.pk"
           OUT = "psx_data"
           CACHE = os.path.join(OUT, "_cache")
-          HEAD = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PSX-research-script",
-                  "X-Requested-With": "XMLHttpRequest", "Referer": BASE + "/historical"}
+          HEAD = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+                  "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9",
+                  "X-Requested-With": "XMLHttpRequest", "Origin": BASE, "Referer": BASE + "/historical"}
+          DEBUG_LEFT = [3]   # print full diagnostics for the first 3 failures
           PAUSE = 0.35  # seconds between requests - be polite to the PSX server
 
           # Used only if the live KSE-30 list cannot be read from the portal.
@@ -92,25 +95,35 @@ jobs:
 
           S = requests.Session(); S.headers.update(HEAD)
 
+          def show(tag, r, err=None):
+              if DEBUG_LEFT[0] <= 0: return
+              DEBUG_LEFT[0] -= 1
+              if r is None: print(f"   [diag] {tag}: no response ({err})"); return
+              prev = r.text[:400].replace("\n", " ")
+              print(f"   [diag] {tag}: HTTP {r.status_code}  type={r.headers.get('Content-Type')}  len={len(r.text)}")
+              print(f"   [diag] preview: {prev}")
+
           def get(url, **kw):
-              for attempt in range(4):
+              r = None; err = None
+              for attempt in range(3):
                   try:
                       r = S.get(url, timeout=30, **kw)
                       if r.status_code == 200: return r
-                  except requests.RequestException:
-                      pass
+                  except requests.RequestException as e:
+                      err = e
                   time.sleep(2 * (attempt + 1))
-              return None
+              show("GET " + url, r, err); return None
 
           def post(url, data):
-              for attempt in range(4):
+              r = None; err = None
+              for attempt in range(3):
                   try:
                       r = S.post(url, data=data, timeout=30)
                       if r.status_code == 200: return r
-                  except requests.RequestException:
-                      pass
+                  except requests.RequestException as e:
+                      err = e
                   time.sleep(2 * (attempt + 1))
-              return None
+              show(f"POST {url} {data}", r, err); return None
 
           def num(x):
               x = str(x).replace(",", "").strip()
@@ -146,9 +159,12 @@ jobs:
               out = {}
               if r is None: return out
               try: js = r.json()
-              except ValueError: return out
+              except ValueError:
+                  show("EOD not JSON", r); return out
               rows = js.get("data", js) if isinstance(js, dict) else js
               for row in rows or []:
+                  if isinstance(row, dict):
+                      row = [row.get("timestamp", row.get("date", row.get("time"))), row.get("close", row.get("price")), row.get("volume")]
                   if not isinstance(row, (list, tuple)) or len(row) < 2: continue
                   ts = row[0]
                   try:
@@ -158,6 +174,7 @@ jobs:
                       d = pdate(str(ts))
                   c = num(row[1]); v = num(row[2]) if len(row) > 2 else None
                   if d and c: out[d] = (c, v)
+              if not out: show("EOD parsed 0 rows", r)
               return out
 
           # ------------------------------------------------------ method 2: monthly OHLC
@@ -176,6 +193,7 @@ jobs:
                       if len(td) < 6: continue
                       d = pdate(td[0]); o, h, l, c, v = (num(x) for x in td[1:6])
                       if d and c: rows[d] = (o, h, l, c, v)
+                  if not rows and y >= dt.date.today().year - 1: show(f"HIST {sym} {y}-{m:02d} parsed 0 rows", r)
               done_month = (dt.date(y, m, 1) < dt.date.today().replace(day=1))
               if r is not None and done_month:  # cache only finished months
                   with open(fn, "w") as f: json.dump({str(k): v for k, v in rows.items()}, f)
@@ -192,8 +210,7 @@ jobs:
                       elif started:
                           empty_run += 1
                           if empty_run >= 18: return allrows   # long gap = delisted
-                  sys.stdout.write(f"\r   {sym}: {y}  rows so far {len(allrows):5d}"); sys.stdout.flush()
-              print()
+                  if y % 5 == 0 or y == today.year: print(f"   {sym}: up to {y}  rows so far {len(allrows)}", flush=True)
               return allrows
 
           # ------------------------------------------------------------------ save/check
@@ -233,11 +250,14 @@ jobs:
                   if not a.fast: print(f"   Monthly OHLC: {len(ohlc)} days")
                   res = save(sym, ohlc, eod)
                   if res: summary.append(res); print(f"   saved {res['rows']} rows  {res['first']} -> {res['last']}")
-                  else: print("   NO DATA - check the symbol")
+                  else:
+                      print("   NO DATA - check the symbol")
+                      if i == 2 and not summary:
+                          print("\nSTOP: first 2 symbols returned nothing. Copy the [diag] lines above into the chat."); break
               with open(os.path.join(OUT, "_summary.csv"), "w", newline="") as f:
                   w = csv.DictWriter(f, fieldnames=["symbol", "first", "last", "rows", "ohlc_rows", "eod_rows", "bad_ohlc_rows"])
                   w.writeheader(); w.writerows(summary)
-              print(f"\nDone. {len(summary)} files in ./{OUT}.  Zip that folder and upload it in the chat.")
+              print(f"\nDone. {len(summary)} files in ./{OUT}.", flush=True)
 
           if __name__ == "__main__":
               main()
@@ -248,7 +268,7 @@ jobs:
           ARGS="--from ${{ inputs.from_year }}"
           if [ -n "${{ inputs.symbols }}" ]; then ARGS="$ARGS --symbols ${{ inputs.symbols }}"; fi
           if [ "${{ inputs.fast }}" = "true" ]; then ARGS="$ARGS --fast"; fi
-          python psx_download.py $ARGS
+          python -u psx_download.py $ARGS
 
       - name: Attach results as a zip
         if: always()
