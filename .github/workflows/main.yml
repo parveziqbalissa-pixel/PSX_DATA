@@ -1,4 +1,5 @@
-# PSX_Download_Workflow_v1.02.yml
+# PSX_Download_Workflow_v1.03.yml
+# v1.03: symbols forced to UPPERCASE; first tries plain python-requests headers (as psx-data-reader does), then XHR, then browser
 # v1.02: cookie warm-up (visit PSX pages first), tries 3 header styles, always tests the monthly page, prints settings
 # v1.01: prints what PSX returns (status + preview), browser-like headers, retries/fallbacks, no \r progress
 # ONE file that does everything on GitHub (no Python needed on your PC).
@@ -43,7 +44,7 @@ jobs:
         run: |
           cat > psx_download.py <<'PY'
           """
-          PSX_Download_v1.02.py  -  Pakistan Stock Exchange daily history downloader
+          PSX_Download_v1.03.py  -  Pakistan Stock Exchange daily history downloader
           ---------------------------------------------------------------------------
           Downloads daily price history for the KSE-100 index and the KSE-30 stocks
           from the PSX Data Portal (dps.psx.com.pk) and saves one CSV per symbol.
@@ -94,7 +95,7 @@ jobs:
                             "UBL", "HBL", "MEBL", "BAHL", "BAFL", "NBP", "MLCF", "DGKC", "FCCL", "CHCC",
                             "PSO", "SNGP", "SSGC", "SYS", "TRG", "ATRL", "NRL", "SEARL", "PAEL", "KEL"]
 
-          S = requests.Session(); S.headers.update(HEAD)
+          S = requests.Session()   # default python-requests headers; variants below add extra headers
 
           def show(tag, r, err=None):
               if DEBUG_LEFT[0] <= 0: return
@@ -104,11 +105,13 @@ jobs:
               print(f"   [diag] {tag}: HTTP {r.status_code}  type={r.headers.get('Content-Type')}  len={len(r.text)}")
               print(f"   [diag] preview: {prev}")
 
-          VARIANTS = [{}, {"X-Requested-With": None}, {"X-Requested-With": None, "Origin": None, "Referer": BASE + "/"}]
+          VARIANTS = [{},                                                    # 1: plain (works for psx-data-reader)
+                      {"X-Requested-With": "XMLHttpRequest", "Referer": BASE + "/historical"},   # 2: like the site's own JS
+                      HEAD]                                                  # 3: full browser headers
           def warmup():
               for u in ("/", "/historical", "/indices/KSE100"):
                   try:
-                      r = S.get(BASE + u, timeout=30, headers={"X-Requested-With": None, "Accept": "text/html,*/*"})
+                      r = S.get(BASE + u, timeout=30)
                       print(f"   warm-up {u}: HTTP {r.status_code}, cookies={list(S.cookies.keys())}")
                   except requests.RequestException as e:
                       print(f"   warm-up {u}: failed {e}")
@@ -250,6 +253,7 @@ jobs:
               ap.add_argument("--symbols", nargs="*")
               ap.add_argument("--fast", action="store_true", help="EOD close only (no OHLC)")
               a = ap.parse_args()
+              if a.symbols: a.symbols = [x.strip().upper() for x in a.symbols if x.strip()]
               os.makedirs(CACHE, exist_ok=True)
 
               print(f"Settings: from={a.start}  symbols={a.symbols or 'KSE100 + KSE-30'}  fast={'ON (close only)' if a.fast else 'OFF'}")
