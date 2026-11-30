@@ -1,0 +1,269 @@
+# PSX_Download_Workflow_v1.00.yml
+# ONE file that does everything on GitHub (no Python needed on your PC).
+# Put it in your repository at:   .github/workflows/PSX_Download_Workflow_v1.00.yml
+# Then: Actions tab -> "PSX download" -> Run workflow.
+# Results are saved into the repository in the folder psx_data/ (one CSV per symbol)
+# and also attached to the run as a zip ("psx_data") you can download.
+name: PSX download
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_year:
+        description: "Start year"
+        default: "2000"
+      symbols:
+        description: "Symbols separated by spaces (leave empty = KSE100 + KSE-30)"
+        default: ""
+      fast:
+        description: "Close prices only (much faster, no Open/High/Low)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install packages
+        run: pip install requests beautifulsoup4
+
+      - name: Write download script
+        run: |
+          cat > psx_download.py <<'PY'
+          """
+          PSX_Download_v1.00.py  -  Pakistan Stock Exchange daily history downloader
+          ---------------------------------------------------------------------------
+          Downloads daily price history for the KSE-100 index and the KSE-30 stocks
+          from the PSX Data Portal (dps.psx.com.pk) and saves one CSV per symbol.
+
+          Output folder:  psx_data/
+              KSE100.csv, OGDC.csv, ENGRO.csv, ...   columns: Date,Open,High,Low,Close,Volume
+              _summary.csv                           first/last date and row count per symbol
+              _kse30_list.txt                        the symbol list that was used
+
+          Two download methods are used for every symbol:
+            1. EOD time series  (fast, 1 request, full history of Close + Volume)
+            2. Monthly history  (1 request per month, gives Open/High/Low/Close/Volume)
+          The OHLC result is preferred; the EOD series fills any days the monthly pages miss.
+
+          HOW TO RUN (Windows):
+            1. Install Python 3.9+ from python.org (tick "Add Python to PATH").
+            2. Open Command Prompt in the folder with this file and run:
+                  pip install requests beautifulsoup4
+                  python PSX_Download_v1.00.py
+            3. Optional switches:
+                  python PSX_Download_v1.00.py --from 2005          (start year, default 2000)
+                  python PSX_Download_v1.00.py --symbols OGDC LUCK  (your own list)
+                  python PSX_Download_v1.00.py --fast               (EOD close only, skips OHLC)
+            4. When finished, zip the psx_data folder and upload it in the chat.
+
+          The script can be stopped and run again: months already downloaded are kept in
+          psx_data/_cache and are not fetched twice.
+          """
+          import argparse, csv, datetime as dt, json, os, re, sys, time
+
+          try:
+              import requests
+              from bs4 import BeautifulSoup
+          except ImportError:
+              sys.exit("Missing packages. Run:  pip install requests beautifulsoup4")
+
+          BASE = "https://dps.psx.com.pk"
+          OUT = "psx_data"
+          CACHE = os.path.join(OUT, "_cache")
+          HEAD = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PSX-research-script",
+                  "X-Requested-With": "XMLHttpRequest", "Referer": BASE + "/historical"}
+          PAUSE = 0.35  # seconds between requests - be polite to the PSX server
+
+          # Used only if the live KSE-30 list cannot be read from the portal.
+          FALLBACK_KSE30 = ["OGDC", "PPL", "MARI", "POL", "ENGROH", "EFERT", "FFC", "LUCK", "HUBC", "MCB",
+                            "UBL", "HBL", "MEBL", "BAHL", "BAFL", "NBP", "MLCF", "DGKC", "FCCL", "CHCC",
+                            "PSO", "SNGP", "SSGC", "SYS", "TRG", "ATRL", "NRL", "SEARL", "PAEL", "KEL"]
+
+          S = requests.Session(); S.headers.update(HEAD)
+
+          def get(url, **kw):
+              for attempt in range(4):
+                  try:
+                      r = S.get(url, timeout=30, **kw)
+                      if r.status_code == 200: return r
+                  except requests.RequestException:
+                      pass
+                  time.sleep(2 * (attempt + 1))
+              return None
+
+          def post(url, data):
+              for attempt in range(4):
+                  try:
+                      r = S.post(url, data=data, timeout=30)
+                      if r.status_code == 200: return r
+                  except requests.RequestException:
+                      pass
+                  time.sleep(2 * (attempt + 1))
+              return None
+
+          def num(x):
+              x = str(x).replace(",", "").strip()
+              try: return float(x)
+              except ValueError: return None
+
+          def pdate(s):
+              s = s.strip()
+              for f in ("%b %d, %Y", "%d %b %Y", "%Y-%m-%d", "%d-%m-%Y", "%b %d %Y", "%d/%m/%Y", "%m/%d/%Y"):
+                  try: return dt.datetime.strptime(s, f).date()
+                  except ValueError: pass
+              return None
+
+          # ---------------------------------------------------------------- symbol list
+          def kse30_symbols():
+              r = get(BASE + "/indices/KSE30")
+              syms = []
+              if r is not None:
+                  soup = BeautifulSoup(r.text, "html.parser")
+                  for a in soup.find_all("a", href=True):
+                      m = re.match(r"^/company/([A-Z0-9]+)$", a["href"])
+                      if m and m.group(1) not in syms: syms.append(m.group(1))
+              if 20 <= len(syms) <= 40:
+                  print(f"KSE-30 list read from PSX portal: {len(syms)} symbols")
+                  return syms
+              print("Could not read the live KSE-30 list - using the built-in list (check it!)")
+              return FALLBACK_KSE30
+
+          # ------------------------------------------------------------ method 1: EOD
+          def eod_series(sym):
+              """Full history of close (+volume) in one call. Returns {date: (close, volume)}."""
+              r = get(f"{BASE}/timeseries/eod/{sym}")
+              out = {}
+              if r is None: return out
+              try: js = r.json()
+              except ValueError: return out
+              rows = js.get("data", js) if isinstance(js, dict) else js
+              for row in rows or []:
+                  if not isinstance(row, (list, tuple)) or len(row) < 2: continue
+                  ts = row[0]
+                  try:
+                      ts = float(ts); ts = ts / 1000 if ts > 1e11 else ts
+                      d = dt.datetime.utcfromtimestamp(ts).date()
+                  except (TypeError, ValueError):
+                      d = pdate(str(ts))
+                  c = num(row[1]); v = num(row[2]) if len(row) > 2 else None
+                  if d and c: out[d] = (c, v)
+              return out
+
+          # ------------------------------------------------------ method 2: monthly OHLC
+          def month_ohlc(sym, y, m):
+              """One month of OHLCV from the Historical Data page. Cached on disk."""
+              fn = os.path.join(CACHE, f"{sym}_{y}_{m:02d}.json")
+              if os.path.exists(fn):
+                  with open(fn) as f: return {pdate(k): tuple(v) for k, v in json.load(f).items()}
+              r = post(BASE + "/historical", {"month": m, "year": y, "symbol": sym})
+              time.sleep(PAUSE)
+              rows = {}
+              if r is not None:
+                  soup = BeautifulSoup(r.text, "html.parser")
+                  for tr in soup.find_all("tr"):
+                      td = [t.get_text(" ", strip=True) for t in tr.find_all("td")]
+                      if len(td) < 6: continue
+                      d = pdate(td[0]); o, h, l, c, v = (num(x) for x in td[1:6])
+                      if d and c: rows[d] = (o, h, l, c, v)
+              done_month = (dt.date(y, m, 1) < dt.date.today().replace(day=1))
+              if r is not None and done_month:  # cache only finished months
+                  with open(fn, "w") as f: json.dump({str(k): v for k, v in rows.items()}, f)
+              return rows
+
+          def ohlc_history(sym, start_year):
+              today = dt.date.today(); allrows = {}; empty_run = 0; started = False
+              for y in range(start_year, today.year + 1):
+                  for m in range(1, 13):
+                      if dt.date(y, m, 1) > today: break
+                      rows = month_ohlc(sym, y, m)
+                      if rows:
+                          started = True; empty_run = 0; allrows.update(rows)
+                      elif started:
+                          empty_run += 1
+                          if empty_run >= 18: return allrows   # long gap = delisted
+                  sys.stdout.write(f"\r   {sym}: {y}  rows so far {len(allrows):5d}"); sys.stdout.flush()
+              print()
+              return allrows
+
+          # ------------------------------------------------------------------ save/check
+          def save(sym, ohlc, eod):
+              merged = dict(ohlc)
+              for d, (c, v) in eod.items():
+                  if d not in merged: merged[d] = (None, None, None, c, v)
+              if not merged: return None
+              # basic checks
+              bad = sum(1 for o, h, l, c, v in merged.values()
+                        if None not in (o, h, l) and not (l - 1e-6 <= min(o, c) and h + 1e-6 >= max(o, c)))
+              fn = os.path.join(OUT, f"{sym}.csv")
+              with open(fn, "w", newline="") as f:
+                  w = csv.writer(f); w.writerow(["Date", "Open", "High", "Low", "Close", "Volume"])
+                  for d in sorted(merged):
+                      w.writerow([d.isoformat()] + ["" if x is None else x for x in merged[d]])
+              ds = sorted(merged)
+              return dict(symbol=sym, first=ds[0].isoformat(), last=ds[-1].isoformat(), rows=len(ds),
+                          ohlc_rows=len(ohlc), eod_rows=len(eod), bad_ohlc_rows=bad)
+
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--from", dest="start", type=int, default=2000)
+              ap.add_argument("--symbols", nargs="*")
+              ap.add_argument("--fast", action="store_true", help="EOD close only (no OHLC)")
+              a = ap.parse_args()
+              os.makedirs(CACHE, exist_ok=True)
+
+              syms = a.symbols or (["KSE100"] + kse30_symbols())
+              with open(os.path.join(OUT, "_kse30_list.txt"), "w") as f: f.write("\n".join(syms))
+              summary = []
+              for i, sym in enumerate(syms, 1):
+                  print(f"[{i}/{len(syms)}] {sym}")
+                  eod = eod_series(sym); time.sleep(PAUSE)
+                  print(f"   EOD series: {len(eod)} days" + (f" ({min(eod)} to {max(eod)})" if eod else ""))
+                  ohlc = {} if a.fast else ohlc_history(sym, a.start)
+                  if not a.fast: print(f"   Monthly OHLC: {len(ohlc)} days")
+                  res = save(sym, ohlc, eod)
+                  if res: summary.append(res); print(f"   saved {res['rows']} rows  {res['first']} -> {res['last']}")
+                  else: print("   NO DATA - check the symbol")
+              with open(os.path.join(OUT, "_summary.csv"), "w", newline="") as f:
+                  w = csv.DictWriter(f, fieldnames=["symbol", "first", "last", "rows", "ohlc_rows", "eod_rows", "bad_ohlc_rows"])
+                  w.writeheader(); w.writerows(summary)
+              print(f"\nDone. {len(summary)} files in ./{OUT}.  Zip that folder and upload it in the chat.")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Download PSX data
+        run: |
+          ARGS="--from ${{ inputs.from_year }}"
+          if [ -n "${{ inputs.symbols }}" ]; then ARGS="$ARGS --symbols ${{ inputs.symbols }}"; fi
+          if [ "${{ inputs.fast }}" = "true" ]; then ARGS="$ARGS --fast"; fi
+          python psx_download.py $ARGS
+
+      - name: Attach results as a zip
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: psx_data
+          path: |
+            psx_data/*.csv
+            psx_data/*.txt
+
+      - name: Save CSV files into the repository
+        if: always()
+        run: |
+          git config user.name "psx-bot"
+          git config user.email "psx-bot@users.noreply.github.com"
+          git add psx_data/*.csv psx_data/*.txt || true
+          git commit -m "PSX data $(date -u +%Y-%m-%d)" || echo "nothing to commit"
+          git push
