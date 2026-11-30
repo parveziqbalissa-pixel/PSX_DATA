@@ -1,4 +1,5 @@
-# PSX_Download_Workflow_v1.01.yml
+# PSX_Download_Workflow_v1.02.yml
+# v1.02: cookie warm-up (visit PSX pages first), tries 3 header styles, always tests the monthly page, prints settings
 # v1.01: prints what PSX returns (status + preview), browser-like headers, retries/fallbacks, no \r progress
 # ONE file that does everything on GitHub (no Python needed on your PC).
 # Put it in your repository at:   .github/workflows/PSX_Download_Workflow_v1.00.yml
@@ -17,7 +18,7 @@ on:
         description: "Symbols separated by spaces (leave empty = KSE100 + KSE-30)"
         default: ""
       fast:
-        description: "Close prices only (much faster, no Open/High/Low)"
+        description: "Close prices only (leave UNTICKED)"
         type: boolean
         default: false
 
@@ -42,7 +43,7 @@ jobs:
         run: |
           cat > psx_download.py <<'PY'
           """
-          PSX_Download_v1.01.py  -  Pakistan Stock Exchange daily history downloader
+          PSX_Download_v1.02.py  -  Pakistan Stock Exchange daily history downloader
           ---------------------------------------------------------------------------
           Downloads daily price history for the KSE-100 index and the KSE-30 stocks
           from the PSX Data Portal (dps.psx.com.pk) and saves one CSV per symbol.
@@ -85,7 +86,7 @@ jobs:
           HEAD = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
                   "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9",
                   "X-Requested-With": "XMLHttpRequest", "Origin": BASE, "Referer": BASE + "/historical"}
-          DEBUG_LEFT = [3]   # print full diagnostics for the first 3 failures
+          DEBUG_LEFT = [6]   # print full diagnostics for the first 3 failures
           PAUSE = 0.35  # seconds between requests - be polite to the PSX server
 
           # Used only if the live KSE-30 list cannot be read from the portal.
@@ -103,12 +104,23 @@ jobs:
               print(f"   [diag] {tag}: HTTP {r.status_code}  type={r.headers.get('Content-Type')}  len={len(r.text)}")
               print(f"   [diag] preview: {prev}")
 
+          VARIANTS = [{}, {"X-Requested-With": None}, {"X-Requested-With": None, "Origin": None, "Referer": BASE + "/"}]
+          def warmup():
+              for u in ("/", "/historical", "/indices/KSE100"):
+                  try:
+                      r = S.get(BASE + u, timeout=30, headers={"X-Requested-With": None, "Accept": "text/html,*/*"})
+                      print(f"   warm-up {u}: HTTP {r.status_code}, cookies={list(S.cookies.keys())}")
+                  except requests.RequestException as e:
+                      print(f"   warm-up {u}: failed {e}")
+                  time.sleep(1)
+
           def get(url, **kw):
               r = None; err = None
               for attempt in range(3):
                   try:
-                      r = S.get(url, timeout=30, **kw)
+                      r = S.get(url, timeout=30, headers=VARIANTS[attempt], **kw)
                       if r.status_code == 200: return r
+                      if DEBUG_LEFT[0] > 0: print(f"   [diag] try {attempt+1} GET {url}: HTTP {r.status_code}")
                   except requests.RequestException as e:
                       err = e
                   time.sleep(2 * (attempt + 1))
@@ -118,8 +130,9 @@ jobs:
               r = None; err = None
               for attempt in range(3):
                   try:
-                      r = S.post(url, data=data, timeout=30)
+                      r = S.post(url, data=data, timeout=30, headers=VARIANTS[attempt])
                       if r.status_code == 200: return r
+                      if DEBUG_LEFT[0] > 0: print(f"   [diag] try {attempt+1} POST {url}: HTTP {r.status_code}")
                   except requests.RequestException as e:
                       err = e
                   time.sleep(2 * (attempt + 1))
@@ -239,6 +252,11 @@ jobs:
               a = ap.parse_args()
               os.makedirs(CACHE, exist_ok=True)
 
+              print(f"Settings: from={a.start}  symbols={a.symbols or 'KSE100 + KSE-30'}  fast={'ON (close only)' if a.fast else 'OFF'}")
+              warmup()
+              t = dt.date.today().replace(day=1) - dt.timedelta(days=1)
+              test = month_ohlc((a.symbols or ["OGDC"])[0], t.year, t.month)
+              print(f"   test monthly page {t.year}-{t.month:02d}: {len(test)} rows")
               syms = a.symbols or (["KSE100"] + kse30_symbols())
               with open(os.path.join(OUT, "_kse30_list.txt"), "w") as f: f.write("\n".join(syms))
               summary = []
