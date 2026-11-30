@@ -1,4 +1,5 @@
-# PSX_Download_Workflow_v1.03.yml
+# PSX_Download_Workflow_v1.04.yml
+# v1.04: saves PSX page HTML + JavaScript into psx_data/_debug so the new data addresses can be found; stops early if the test month is empty
 # v1.03: symbols forced to UPPERCASE; first tries plain python-requests headers (as psx-data-reader does), then XHR, then browser
 # v1.02: cookie warm-up (visit PSX pages first), tries 3 header styles, always tests the monthly page, prints settings
 # v1.01: prints what PSX returns (status + preview), browser-like headers, retries/fallbacks, no \r progress
@@ -44,7 +45,7 @@ jobs:
         run: |
           cat > psx_download.py <<'PY'
           """
-          PSX_Download_v1.03.py  -  Pakistan Stock Exchange daily history downloader
+          PSX_Download_v1.04.py  -  Pakistan Stock Exchange daily history downloader
           ---------------------------------------------------------------------------
           Downloads daily price history for the KSE-100 index and the KSE-30 stocks
           from the PSX Data Portal (dps.psx.com.pk) and saves one CSV per symbol.
@@ -261,6 +262,8 @@ jobs:
               t = dt.date.today().replace(day=1) - dt.timedelta(days=1)
               test = month_ohlc((a.symbols or ["OGDC"])[0], t.year, t.month)
               print(f"   test monthly page {t.year}-{t.month:02d}: {len(test)} rows")
+              if not test:
+                  print("STOP: test month empty - the PSX data address has probably changed. Page copies saved in psx_data/_debug."); return
               syms = a.symbols or (["KSE100"] + kse30_symbols())
               with open(os.path.join(OUT, "_kse30_list.txt"), "w") as f: f.write("\n".join(syms))
               summary = []
@@ -285,6 +288,37 @@ jobs:
               main()
           PY
 
+      - name: Save PSX pages for inspection
+        run: |
+          mkdir -p psx_data/_debug
+          cat > discover.py <<'PY'
+          import requests, re, os, urllib.parse as up
+          B = "https://dps.psx.com.pk"; D = "psx_data/_debug"; S = requests.Session()
+          seen = set()
+          def save(name, txt):
+              open(os.path.join(D, name), "w", encoding="utf-8").write(txt)
+          for i, path in enumerate(["/", "/historical", "/company/OGDC", "/indices/KSE100", "/market-summary"]):
+              try:
+                  r = S.get(B + path, timeout=30)
+              except Exception as e:
+                  print(path, "failed", e); continue
+              print(path, r.status_code, len(r.text))
+              save(f"page{i}_{path.strip('/').replace('/', '_') or 'home'}.html", r.text)
+              for src in re.findall(r'<script[^>]+src="([^"]+)"', r.text):
+                  u = up.urljoin(B + path, src)
+                  if "psx.com.pk" not in u or u in seen: continue
+                  seen.add(u)
+                  try:
+                      j = S.get(u, timeout=30)
+                      fn = "js_" + re.sub(r"[^A-Za-z0-9._-]", "_", up.urlparse(u).path)[-80:]
+                      if not fn.endswith(".js"): fn += ".js"
+                      save(fn, j.text); print("  js", u, j.status_code, len(j.text))
+                  except Exception as e:
+                      print("  js fail", u, e)
+          PY
+          sed -i 's/^          //' discover.py
+          python discover.py
+
       - name: Download PSX data
         run: |
           ARGS="--from ${{ inputs.from_year }}"
@@ -300,12 +334,13 @@ jobs:
           path: |
             psx_data/*.csv
             psx_data/*.txt
+            psx_data/_debug/*
 
       - name: Save CSV files into the repository
         if: always()
         run: |
           git config user.name "psx-bot"
           git config user.email "psx-bot@users.noreply.github.com"
-          git add psx_data/*.csv psx_data/*.txt || true
+          git add psx_data/*.csv psx_data/*.txt psx_data/_debug || true
           git commit -m "PSX data $(date -u +%Y-%m-%d)" || echo "nothing to commit"
           git push
